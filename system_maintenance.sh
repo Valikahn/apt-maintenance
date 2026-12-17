@@ -1,633 +1,494 @@
 #!/usr/bin/env bash
-
 ###############################################################################
-# System Maintenance and Update Script with Service Restart
-# Author: V4L1K4HN
-# Web: http://www.insentrica.com
-# Date: 23 July 2026
-# Description: Performs comprehensive system updates, cleanup, automatic
-#              service restarts with robust error handling and logging.
+# APT Maintenance - mandatory read-only assessment, then authorised maintenance
+# Author: V4L1K4HN | https://www.insentrica.com
+# Version: 1.2.0 | December 2026
+# Requires Bash 4+, APT and Bubblewrap with working user/network namespaces.
 ###############################################################################
 
-# Ensure the script is run with root privileges
-if [ "$(id -u)" -ne 0 ]; then
-    echo "╔══════════════════════════════════════════════════════════╗"
-    echo "║                    ERROR: ROOT REQUIRED                  ║"
-    echo "╚══════════════════════════════════════════════════════════╝"
-    echo ""
-    echo "This script must be executed with root privileges."
-    echo ""
-    echo "Please run using one of the following methods:"
-    echo "  1. sudo ./system_maintenance.sh"
-    echo "  2. su -c './system_maintenance.sh'"
-    echo ""
-    exit 1
+# Clear the terminal on launch, including help/version. Never emit escape
+# sequences into redirected output; no external clear command is required.
+if [[ -t 1 ]]; then printf '\033[2J\033[H'; fi
+
+set -u
+set -o pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C
+unset APT_CONFIG BASH_ENV ENV
+readonly VERSION=1.2.0
+readonly LOG_DIR=/var/log/apt-maintenance
+readonly ROTATE_FILE=/etc/logrotate.d/apt-maintenance
+readonly APT=/usr/bin/apt-get
+readonly BWRAP=/usr/bin/bwrap
+readonly SUDO=/usr/bin/sudo
+readonly MIN_FREE_KB=1048576
+PHASE=ASSESSMENT
+LOG_FILE=
+BLOCKED=0
+NEED_INSTALL=0
+
+if [[ -t 1 && ${TERM:-dumb} != dumb && -z ${NO_COLOR+x} ]]; then
+    C_BLUE=$'\033[1;36m'; C_GREEN=$'\033[0;32m'
+    C_YELLOW=$'\033[0;33m'; C_RED=$'\033[0;31m'; C_RESET=$'\033[0m'
+else
+    C_BLUE=; C_GREEN=; C_YELLOW=; C_RED=; C_RESET=
 fi
 
-# Version Control
-VERSION=1.1
-MONTH="July"
-YEAR=2026
-
-# Configuration
-TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
-LOG_DIR="/var/log/apt-maintenance"
-LOG_FILE="${LOG_DIR}/apt_maintenance_${TIMESTAMP}.log"
-MAX_RETRIES=3
-RETRY_DELAY=5
-MAX_SLEEP=2
-DRY_RUN=false
-
-# Set environment variables to prevent interactive prompts
-export DEBIAN_FRONTEND=noninteractive
-export DEBIAN_PRIORITY=critical
-
-# Color codes for output
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-BLUE='\033[0;34m'
-CYAN='\033[0;36m'
-MAGENTA='\033[0;35m'
-WHITE='\033[1;37m'
-NC='\033[0m' # No Color
-BOLD='\033[1m'
-
-# Function for standardized logging
-log() {
-    local level=$1
-    local message=$2
-    local timestamp=$(date +"%Y-%m-%d %H:%M:%S")
-    echo "[${timestamp}] [${level}] ${message}" >> "$LOG_FILE"
+heading() { printf '\n%s%s%s\n%s\n' "$C_BLUE" "$1" "$C_RESET" '----------------------------------------------------------------'; }
+status() {
+    local label=$1 colour=$C_BLUE; shift
+    case "$label" in
+        OK|UNCHANGED) colour=$C_GREEN ;;
+        BLOCKED|ERROR|REMOVE) colour=$C_RED ;;
+        WARNING|SKIP|UNKNOWN|MODIFY|CREATE) colour=$C_YELLOW ;;
+    esac
+    printf '%s[%-9s]%s %s\n' "$colour" "$label" "$C_RESET" "$*"
 }
-
-# Function for colored console output
-print_header() {
-    local text=$1
-    echo -e "\n${BOLD}${CYAN}============================================================${NC}"
-    echo -e "${BOLD}${CYAN}  ${text}${NC}"
-    echo -e "${BOLD}${CYAN}============================================================${NC}\n"
-    log "INFO" "=== $text ==="
-}
-
-print_step() {
-    local step=$1
-    local text=$2
-    echo -e "${BOLD}${BLUE}[STEP $step]${NC} ${WHITE}${text}${NC}"
-    log "INFO" "Step $step: $text"
-}
-
-print_success() {
-    local text=$1
-    echo -e "${GREEN}✓${NC} ${text}"
-    log "INFO" "SUCCESS: $text"
-}
-
-print_warning() {
-    local text=$1
-    echo -e "${YELLOW}⚠${NC} ${text}"
-    log "WARN" "$text"
-}
-
-print_error() {
-    local text=$1
-    echo -e "${RED}✗${NC} ${text}"
-    log "ERROR" "$text"
-}
-
-print_info() {
-    local text=$1
-    echo -e "${CYAN}[INFO]${NC} ${text}"
-    log "INFO" "$text"
-}
-
-print_action() {
-    local text=$1
-    echo -e "  ${MAGENTA}→${NC} ${text}"
-    log "INFO" "ACTION: $text"
-}
-
-# Create log directory if it doesn't exist
-create_log_directory() {
-    if [ ! -d "$LOG_DIR" ]; then
-        mkdir -p "$LOG_DIR"
-        chmod 755 "$LOG_DIR"
-        print_success "Created log directory: $LOG_DIR"
-    fi
-}
-
-# Setup automated log rotation
-setup_log_rotation() {
-    local logrotate_conf="/etc/logrotate.d/apt-maintenance"
-    if [ ! -f "$logrotate_conf" ]; then
-        cat <<EOF > "$logrotate_conf"
-$LOG_DIR/*.log {
-    weekly
-    rotate 4
-    compress
-    delaycompress
-    missingok
-    notifempty
-    create 0640 root root
-}
-EOF
-        print_success "Log rotation configured (keeps last 4 weeks of logs)"
-        log "INFO" "Log rotation configured at $logrotate_conf"
-    fi
-}
-
-# Pre-flight checks: Network and Disk Space
-run_preflight_checks() {
-    print_header "Running Pre-Flight Checks"
-    
-    print_step "1" "Checking internet connectivity..."
-    print_action "Pinging Cloudflare DNS (1.1.1.1)..."
-    if ! ping -c 1 -W 5 1.1.1.1 &> /dev/null; then
-        print_error "No internet connection detected."
-        print_warning "Please check your network connection and try again."
-        log "ERROR" "Pre-flight check failed: No internet connection"
-        exit 1
-    fi
-    print_success "Internet connection is active"
-	sleep $MAX_SLEEP
-    
-    print_step "2" "Checking available disk space..."
-    local free_space_kb=$(df / | awk 'NR==2 {print $4}')
-    local free_space_gb=$((free_space_kb / 1024 / 1024))
-    print_action "Free space on root partition: ${free_space_gb}GB"
-    
-    if [ "$free_space_kb" -lt 1048576 ]; then
-        print_error "Insufficient disk space on root partition."
-        print_warning "At least 1GB of free space is required for safe updates."
-        log "ERROR" "Pre-flight check failed: Insufficient disk space"
-        exit 1
-    fi
-    print_success "Sufficient disk space available (${free_space_gb}GB)"
-	sleep $MAX_SLEEP
-    
-    log "INFO" "All pre-flight checks passed successfully"
-}
-
-# Send desktop notification
-send_desktop_notification() {
-    local title=$1
-    local message=$2
-    local icon=${3:-"software-update-available"}
-    
-    local REAL_USER=$(logname 2>/dev/null || echo "$SUDO_USER")
-    
-    if [ -n "$REAL_USER" ] && [ "$REAL_USER" != "root" ]; then
-        local USER_UID=$(id -u "$REAL_USER" 2>/dev/null)
-        local DBUS_ADDR="unix:path=/run/user/${USER_UID}/bus"
-        
-        print_action "Sending desktop notification to user: $REAL_USER"
-        
-        if sudo -u "$REAL_USER" DBUS_SESSION_BUS_ADDRESS="$DBUS_ADDR" \
-            notify-send -i "$icon" -t 15000 "$title" "$message" 2>/dev/null; then
-            log "INFO" "Desktop notification sent successfully to $REAL_USER"
-        else
-            log "WARN" "Could not send desktop notification (user may not have active session)"
-        fi
+block() { BLOCKED=1; status BLOCKED "$*"; }
+on_signal() {
+    if [[ $PHASE == ASSESSMENT ]]; then
+        printf '\nAssessment interrupted. No maintenance actions were authorised.\n' >&2
     else
-        log "INFO" "Skipping desktop notification (no valid user session detected)"
+        printf '\nMaintenance interrupted. Changes may already have occurred. Review the system and log.\n' >&2
     fi
+    exit 130
+}
+trap on_signal INT
+trap on_signal TERM HUP
+
+usage() {
+    printf '%s\n' "APT Maintenance v$VERSION" \
+        'Usage: ./system_maintenance.sh [--help|--version]' \
+        'The read-only, offline assessment always runs before maintenance.' \
+        'Live maintenance is available only after an explicit interactive confirmation.' \
+        'Run as your ordinary user; sudo is requested only after approval.' \
+        'An existing Bubblewrap installation with working isolation is required.' \
+        'No dependencies are installed to make the assessment work.'
 }
 
-# Function to execute commands with error handling and generic repository self-healing
-execute_with_correction() {
-    local cmd=$1
-    local description=$2
-    local attempt=1
-    
-    if [ "$DRY_RUN" = true ]; then
-        print_warning "[DRY RUN] Would execute: $description"
-        print_action "Command: $cmd"
-        log "INFO" "[DRY RUN] Would execute: $description"
-        return 0
-    fi
-    
-    print_action "Executing: $description"
-    
-    while [ $attempt -le $MAX_RETRIES ]; do
-        if [ $attempt -gt 1 ]; then
-            print_warning "Retry attempt $attempt of $MAX_RETRIES for: $description"
-        fi
-        
-        if eval "$cmd" >> "$LOG_FILE" 2>&1; then
-            print_success "$description completed successfully"
-            sleep $MAX_SLEEP
-            return 0
-        else
-            local exit_code=$?
-            print_error "$description failed with exit code $exit_code"
-            
-            # GENERIC SELF-HEALING FOR APT REPOSITORY FAILURES
-            if [[ "$description" == *"Updating package lists"* ]] || [[ "$cmd" == *"apt update"* ]]; then
-                print_info "Analyzing apt update failure for problematic repositories..."
-                
-                local failing_repo=""
-                # Pattern 1: Match "The repository 'URL' is not signed."
-                failing_repo=$(grep "The repository" "$LOG_FILE" 2>/dev/null | tail -n 1 | sed -n "s/.*The repository '\([^']*\)'.*/\1/p" | awk '{print $1}')
-                
-                # Pattern 2: Match "OpenPGP signature verification failed: URL"
-                if [ -z "$failing_repo" ]; then
-                    failing_repo=$(grep "signature verification failed" "$LOG_FILE" 2>/dev/null | tail -n 1 | grep -E -o 'https?://[^ ]+')
-                fi
-                
-                if [ -n "$failing_repo" ]; then
-                    print_warning "Detected problematic repository: $failing_repo"
-                    print_info "Searching for and disabling the offending repository source..."
-                    
-                    # Find the source file containing this URL (checks both sources.list.d and main sources.list)
-                    local source_file=$(grep -rl "$failing_repo" /etc/apt/sources.list.d/ /etc/apt/sources.list 2>/dev/null | head -n 1)
-                    
-                    if [ -n "$source_file" ]; then
-                        local backup_file="${source_file}.disabled.${TIMESTAMP}"
-                        print_action "Disabling: $source_file -> $backup_file"
-                        mv "$source_file" "$backup_file" >> "$LOG_FILE" 2>&1
-                        print_success "Problematic repository disabled. Clearing apt lists for a clean retry."
-                        
-                        # Clear apt lists to ensure a fresh start on the next retry
-                        rm -rf /var/lib/apt/lists/* >> "$LOG_FILE" 2>&1
-                    else
-                        print_warning "Could not automatically locate the source file for $failing_repo"
-                    fi
-                else
-                    print_info "Could not automatically identify the failing repository from logs."
-                fi
-            fi
-            
-            sleep $MAX_SLEEP
-            
-            if [ $attempt -lt $MAX_RETRIES ]; then
-                print_info "Deploying standard corrective actions..."
-                rm -f /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/cache/apt/archives/lock >> "$LOG_FILE" 2>&1
-                dpkg --configure -a >> "$LOG_FILE" 2>&1 || true
-                print_info "Waiting ${RETRY_DELAY} seconds before retry..."
-                sleep $RETRY_DELAY
-            fi
-        fi
-        ((attempt++))
-    done
-    
-    print_error "Critical failure: '$description' failed after $MAX_RETRIES attempts"
-    return 1
+case $# in
+    0) ;;
+    1)
+        case $1 in
+            --help|-h) usage; exit 0 ;;
+            --version|-v) printf 'apt-maintenance %s\n' "$VERSION"; exit 0 ;;
+            *) status ERROR "Unsupported argument: $1"; usage; exit 2 ;;
+        esac ;;
+    *) status ERROR 'Unexpected arguments.'; usage; exit 2 ;;
+esac
+
+banner() {
+    printf '%s%s%s\n' "$C_BLUE" '============================================================' "$C_RESET"
+    printf '              APT MAINTENANCE v%s\n' "$VERSION"
+    printf '                       V4L1K4HN\n'
+    printf '                    December 2026\n'
+    printf '%s%s%s\n' "$C_BLUE" '============================================================' "$C_RESET"
+    status OK 'Read-only, offline assessment - no maintenance writes or privilege elevation.'
 }
 
-# Function to install and configure needrestart
-install_and_configure_needrestart() {
-    print_header "Installing and Configuring needrestart"
-    
-    print_step "1" "Checking if needrestart is installed"
-    if command -v needrestart &> /dev/null; then
-        print_success "needrestart is already installed"
-		sleep $MAX_SLEEP
-    else
-        print_info "Installing needrestart..."
-        if apt-get install -y needrestart >> "$LOG_FILE" 2>&1; then
-            print_success "needrestart installed successfully"
-			sleep $MAX_SLEEP
-        else
-            print_error "Failed to install needrestart"
-			sleep $MAX_SLEEP
-            return 1
-        fi
-    fi
-    
-    print_step "2" "Configuring needrestart for automatic restarts"
-    local config_file="/etc/needrestart/needrestart.conf"
-    
-    if [ -f "$config_file" ]; then
-        cp "$config_file" "${config_file}.bak.$TIMESTAMP"
-        print_info "Backed up existing configuration"
-    fi
-    
-    if grep -q "^\$nrconf{restart}" "$config_file" 2>/dev/null; then
-        sed -i "s/^\$nrconf{restart}.*/\$nrconf{restart} = 'a';  # 'a' = automatic, 'l' = list only, 'i' = interactive/" "$config_file"
-    else
-        echo "" >> "$config_file"
-        echo "# Auto-configured by maintenance script on $(date)" >> "$config_file"
-        echo "\$nrconf{restart} = 'a';  # 'a' = automatic, 'l' = list only, 'i' = interactive" >> "$config_file"
-    fi
-    
-    print_success "needrestart configured for automatic service restarts"
-	sleep $MAX_SLEEP
-    log "INFO" "needrestart configuration: \$nrconf{restart} = 'a'"
-    
-    return 0
-}
-
-# Function to detect and restart services using outdated libraries
-restart_outdated_services() {
-    if [ "$DRY_RUN" = true ]; then
-        print_header "Service Management (DRY RUN)"
-        print_warning "Would check and restart outdated services"
-        return 0
-    fi
-
-    print_header "Checking and Restarting Outdated Services"
-    
-    local services_restarted=0
-    
-    print_step "1" "Running needrestart to detect outdated services"
-    print_info "This is the safest method as it avoids restarting critical GUI/session services."
-    print_info "This may take a moment..."
-    
-    if needrestart -b -r a >> "$LOG_FILE" 2>&1; then
-        print_success "needrestart completed - services restarted automatically"
-        ((services_restarted++))
-    else
-        print_warning "needrestart encountered some issues (check log for details)"
-    fi
-    
-    print_step "2" "Checking safe, non-GUI system services"
-    print_info "Skipping core desktop services (like dbus) to prevent killing your terminal session."
-    
-    local common_services=(
-        "cron"
-        "rsyslog"
-        "sshd"
-        "cups"
+# Only read-only information gathering is reachable during ASSESSMENT.
+# The APT sandbox exposes an allowlisted filesystem, not the host root, home,
+# /run, host /tmp, host devices, or host network. Its root and host mounts are
+# read-only. No fallback invokes APT outside this sandbox.
+sandbox_apt() {
+    local path target
+    local -a args=(
+        --unshare-user --unshare-net --unshare-pid --unshare-ipc --unshare-uts
+        --disable-userns --cap-drop ALL --die-with-parent --new-session
+        --clearenv --setenv PATH /usr/sbin:/usr/bin:/sbin:/bin
+        --setenv LC_ALL C --setenv HOME /nonexistent
+        --ro-bind /usr /usr
+        --proc /proc --dev /dev --dir /tmp --dir /var/tmp
     )
-    
-    for service in "${common_services[@]}"; do
-        if systemctl is-active --quiet "$service" 2>/dev/null; then
-            print_action "Checking service: $service"
-            if systemctl show "$service" --property=MainPID --value | grep -q .; then
-                print_info "Restarting service: $service"
-                if systemctl restart "$service" >> "$LOG_FILE" 2>&1; then
-                    print_success "Successfully restarted: $service"
-                    ((services_restarted++))
-                else
-                    print_warning "Failed to restart: $service"
-                fi
-            fi
+    [[ -x $BWRAP && -x $APT ]] || return 125
+    for path in /bin /sbin /lib /lib64; do
+        if [[ -L $path ]]; then
+            target=$(readlink -- "$path") || return 125
+            args+=(--symlink "$target" "$path")
+        elif [[ -d $path ]]; then
+            args+=(--ro-bind "$path" "$path")
         fi
     done
-    
-    print_step "3" "Scanning for processes using deleted libraries"
-    
-    if command -v lsof &> /dev/null; then
-        local deleted_libs=$(lsof +L1 2>/dev/null | grep -E '\.so|DEL' | awk '{print $1}' | sort -u)
-        
-        if [ -n "$deleted_libs" ]; then
-            print_warning "Found processes using deleted libraries:"
-            echo "$deleted_libs" | while read -r proc; do
-                echo -e "    ${YELLOW}- $proc${NC}"
-            done
-        else
-            print_success "No processes found using deleted libraries"
-        fi
-    fi
-    
-    echo ""
-    print_info "Total additional services restarted: $services_restarted"
-    return 0
+    for path in /etc/apt /var/lib/dpkg /var/lib/apt; do
+        [[ -d $path && -r $path && -x $path ]] || return 125
+        args+=(--ro-bind "$path" "$path")
+    done
+    for path in /etc/dpkg /etc/passwd /etc/group /etc/nsswitch.conf /etc/ld.so.cache /etc/os-release /etc/debian_version /var/cache/apt; do
+        if [[ -e $path ]]; then args+=(--ro-bind "$path" "$path"); fi
+    done
+    # All bind mounts are read-only; the private root is remounted read-only.
+    # --dev creates only private minimal devices (e.g. /dev/null).
+    "$BWRAP" "${args[@]}" --chdir / --remount-ro / -- "$APT" \
+        --simulate \
+        -o Debug::NoLocking=true \
+        -o Dir::Cache::pkgcache= \
+        -o Dir::Cache::srcpkgcache= \
+        -o APT::Get::Show-User-Simulation-Note=true \
+        -o APT::Get::AllowUnauthenticated=false \
+        -o APT::Get::Allow-Downgrades=false \
+        -o APT::Get::Allow-Change-Held-Packages=false \
+        -o APT::Get::Allow-Remove-Essential=false \
+        -o APT::Get::force-yes=false \
+        -o APT::Get::Assume-Yes=false \
+        -o APT::Get::Assume-No=false \
+        "$@" </dev/null
 }
 
-# Function to check if reboot is required
-check_reboot_required() {
-    print_header "Checking if Reboot is Required"
-    
-    local reboot_needed=false
-    
-    if [ -f /var/run/reboot-required ]; then
-        print_warning "Reboot is required (kernel or critical system update detected)"
-		sleep $MAX_SLEEP
-        reboot_needed=true
+# No temporary output file: capture only in process memory.
+capture_plan() {
+    local result_name=$1 output rc; shift
+    output=$(sandbox_apt "$@" 2>&1)
+    rc=$?
+    if (( rc != 0 )); then
+        status BLOCKED "Protected APT simulation failed (exit $rc): $*"
+        [[ -z $output ]] || printf '%s\n' "$output"
+        status SKIP 'No unsandboxed APT simulation or live fallback will be attempted.'
+        return 1
     fi
-    
-    if [ -f /var/run/reboot-required.pkgs ]; then
-        if grep -q "linux" /var/run/reboot-required.pkgs 2>/dev/null; then
-            print_warning "Kernel update detected - reboot required"
-			sleep $MAX_SLEEP
-            reboot_needed=true
+    if printf '%s\n' "$output" | awk '/^(W:|E:|Warning:|Error:)/ {seen=1} END {exit !seen}'; then
+        status BLOCKED "APT reported a warning or error; the plan cannot be trusted: $*"
+        printf '%s\n' "$output"
+        return 1
+    fi
+    # APT must report a readable package plan, including the no-change case.
+    if ! printf '%s\n' "$output" | awk '/^[0-9]+ upgraded, [0-9]+ newly installed, [0-9]+ to remove and [0-9]+ not upgraded\./ || /^[[:space:]]*Upgrading: [0-9]+, Installing: [0-9]+, Removing: [0-9]+, Not Upgrading: [0-9]+/ {seen=1} END {exit !seen}'; then
+        status BLOCKED "APT did not return the expected package summary: $*"
+        printf '%s\n' "$output"
+        return 1
+    fi
+    printf -v "$result_name" '%s' "$output"
+}
+
+# Compare complete action lines and package-count summary, not just counts.
+# Treat an ordering difference conservatively as a changed plan.
+plan_key() {
+    printf '%s\n' "$1" | awk '/^(Inst|Conf|Remv|Purg) / || /^[0-9]+ upgraded,/ || /^[[:space:]]*Upgrading: [0-9]+, Installing:/ {print}'
+}
+show_plan() {
+    local label=$1 output=$2 line
+    heading "$label"
+    # A here-string can use a temporary file for a large plan. Use a pipe.
+    printf '%s\n' "$output" | while IFS= read -r line; do
+        case $line in
+            Inst\ *)
+                if [[ $line =~ ^Inst[[:space:]][^[:space:]]+[[:space:]]\[ ]]; then status UPDATE "$line"; else status INSTALL "$line"; fi ;;
+            Remv\ *|Purg\ *) status REMOVE "$line" ;;
+            Conf\ *) status MODIFY "$line" ;;
+            *) printf '%s\n' "$line" ;;
+        esac
+    done
+}
+
+check_reboot() {
+    local running path found=0 matched=0
+    running=$(uname -r)
+    if [[ -f /run/reboot-required || -f /var/run/reboot-required ]]; then
+        status WARNING 'An existing reboot-required marker is present.'
+    else
+        status OK 'No reboot-required marker is present (not proof that no reboot is needed).'
+    fi
+    # Do not infer the latest installed kernel from file modification times.
+    # Report visible kernel images that differ; avoid a sort that could spill
+    # temporary files and avoid declaring a reboot based on custom names.
+    for path in /boot/vmlinuz-*; do
+        [[ -f $path ]] || continue
+        found=1
+        if [[ ${path##*/} == "vmlinuz-$running" ]]; then
+            matched=1
+        else
+            status UNKNOWN "Other visible kernel image: ${path##*/}."
+        fi
+    done
+    if (( found && ! matched )); then
+        status WARNING "No visible boot image matches running kernel $running; review reboot needs."
+    fi
+}
+
+assess_system() {
+    local available cache source_count=0 file held pending list_count=0 meta mode stamp newest_stamp=0
+    heading '[1/4] System and package-database assessment'
+    printf 'Hostname: %s\nKernel:   %s\n' "$(hostname)" "$(uname -r)"
+    if [[ -r /etc/os-release ]]; then
+        # Do not source os-release: treat configuration as data, not code.
+        awk -F= '$1=="PRETTY_NAME" {sub(/^"/,"",$2); sub(/"$/,"",$2); print "OS:       " $2; exit}' /etc/os-release
+    fi
+    uptime -p 2>/dev/null || true
+    available=$(df -Pk / | awk 'NR==2 {print $4}')
+    if [[ $available =~ ^[0-9]+$ ]] && (( available >= MIN_FREE_KB )); then
+        status OK "Root filesystem free space: ${available} KiB."
+    else
+        block 'At least 1 GiB of free space on / must be verifiable.'
+    fi
+    if [[ -d /var/cache/apt/archives ]]; then
+        cache=$(du -sk /var/cache/apt/archives 2>/dev/null) && status OK "APT archive cache: ${cache%%[[:space:]]*} KiB." || status UNKNOWN 'APT archive cache size is not fully readable.'
+    else
+        status UNKNOWN 'APT archive cache is absent or inaccessible.'
+    fi
+    if [[ ! -r /var/lib/dpkg/status ]]; then
+        block 'DPKG status database is unavailable.'
+    else
+        held=$(awk '/^Package: / {p=$2} /^Status: hold / {print p}' /var/lib/dpkg/status)
+        if [[ -n $held ]]; then status SKIP 'Held packages (will not be intentionally changed):'; printf '%s\n' "$held"; else status OK 'No held packages found in DPKG status.'; fi
+        pending=$(awk '/^Package: / {p=$2} /^Status: / && ($3=="reinstreq" || $4 ~ /^(half-installed|unpacked|half-configured|triggers-awaited|triggers-pending)$/) {print p ": " $0}' /var/lib/dpkg/status)
+        if [[ -n $pending ]]; then block 'Incomplete or broken DPKG states detected; resolve separately.'; printf '%s\n' "$pending"; fi
+    fi
+    for file in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+        [[ -f $file ]] || continue
+        ((source_count+=1))
+        if [[ -r $file ]]; then status UNCHANGED "Repository configuration: $file"; else block "Repository configuration unreadable: $file"; fi
+    done
+    (( source_count > 0 )) || block 'No conventional APT source configuration was found.'
+    for file in /var/lib/apt/lists/*_Packages*; do
+        [[ -f $file && -r $file ]] || continue
+        ((list_count+=1))
+        stamp=$(stat -c '%Y' -- "$file" 2>/dev/null) || stamp=0
+        if [[ $stamp =~ ^[0-9]+$ ]] && (( stamp > newest_stamp )); then newest_stamp=$stamp; fi
+    done
+    if (( list_count > 0 )); then
+        status OK "$list_count readable local package-index file(s); freshness is not guaranteed."
+        if (( newest_stamp > 0 )); then
+            status OK "Most recent visible package-index modification: $(date -d "@$newest_stamp" -Is)."
+        fi
+        status UNKNOWN 'New upstream versions, availability and signatures are not verified offline.'
+    else
+        block 'No readable local package indices. Refresh separately before running this utility.'
+    fi
+    [[ -x $APT ]] || block 'APT is not available.'
+    [[ -x $BWRAP ]] || block 'Bubblewrap is not installed. Install it separately if desired.'
+    if (( EUID != 0 )) && [[ ! -x $SUDO ]]; then block 'sudo is unavailable; live maintenance cannot be authorised from this account.'; fi
+    if [[ -L $LOG_DIR || ( -e $LOG_DIR && ! -d $LOG_DIR ) ]]; then
+        block "Unsafe log directory path: $LOG_DIR"
+    elif [[ -d $LOG_DIR ]]; then
+        meta=$(stat -c '%u %a' -- "$LOG_DIR" 2>/dev/null) || meta=
+        mode=${meta#* }
+        if [[ ${meta%% *} != 0 || ! $mode =~ ^[0-7]{3,4}$ ]] || (( (8#$mode & 022) != 0 )); then
+            block 'Existing log directory is not verifiably root-owned and protected from group/other writes.'
         fi
     fi
-    
-    local running_kernel=$(uname -r)
-    local latest_kernel=$(ls -1t /boot/vmlinuz-* 2>/dev/null | head -1 | xargs basename 2>/dev/null | sed 's/vmlinuz-//')
-    
-    if [ -n "$latest_kernel" ] && [ "$running_kernel" != "$latest_kernel" ]; then
-        print_warning "Running kernel ($running_kernel) differs from latest installed ($latest_kernel)"
-		sleep $MAX_SLEEP
-        reboot_needed=true
+    if [[ -L $ROTATE_FILE || ( -e $ROTATE_FILE && ! -f $ROTATE_FILE ) ]]; then
+        block "Unsafe logrotate policy path: $ROTATE_FILE"
     fi
-    
-    if [ "$reboot_needed" = true ]; then
-        echo ""
-        echo -e "${RED}${BOLD}============================================================${NC}"
-        echo -e "${RED}${BOLD}  SYSTEM REBOOT IS REQUIRED${NC}"
-        echo -e "${RED}${BOLD}============================================================${NC}"
-        echo -e "${YELLOW}A reboot is required to apply all updates.${NC}"
-        echo ""
-        return 0
+    check_reboot
+}
+
+UPGRADE_PLAN=
+AUTOREMOVE_PLAN=
+NEED_PLAN=
+assess_packages() {
+    heading '[2/4] Protected package simulations'
+    if (( BLOCKED != 0 )); then
+        status SKIP 'Package simulations skipped because assessment prerequisites failed.'
+        return
+    fi
+    if capture_plan UPGRADE_PLAN dist-upgrade; then
+        show_plan 'Distribution upgrade (current local indices)' "$UPGRADE_PLAN"
     else
-        print_success "No reboot required at this time"
-		sleep $MAX_SLEEP
+        block 'Distribution upgrade could not be simulated safely.'
+        return
+    fi
+    if capture_plan AUTOREMOVE_PLAN autoremove --purge; then
+        show_plan 'Autoremove with purge (independent estimate)' "$AUTOREMOVE_PLAN"
+    else
+        block 'Autoremove could not be simulated safely.'
+        return
+    fi
+    if command -v needrestart >/dev/null 2>&1; then
+        status OK 'needrestart is installed; persistent configuration will not be altered.'
+    elif capture_plan NEED_PLAN install needrestart; then
+        NEED_INSTALL=1
+        show_plan 'Optional maintenance dependency: needrestart' "$NEED_PLAN"
+    else
+        status SKIP 'needrestart is missing and its installation could not be safely simulated; it will not be installed.'
+        NEED_PLAN=
+    fi
+    status WARNING 'The separate simulations are not a single atomic transaction. Later plans are checked again.'
+}
+
+describe_changes() {
+    heading '[3/4] Proposed live maintenance actions'
+    [[ -d $LOG_DIR ]] && status UNCHANGED "Existing log directory: $LOG_DIR" || status CREATE "$LOG_DIR"
+    status CREATE "Root-owned maintenance log in $LOG_DIR (after approval only)."
+    if [[ -e $ROTATE_FILE || -L $ROTATE_FILE ]]; then
+        status UNCHANGED "Existing logrotate policy: $ROTATE_FILE"
+    elif [[ -d /etc/logrotate.d ]]; then
+        status CREATE "$ROTATE_FILE"
+    else
+        status SKIP 'Logrotate configuration directory absent; no logrotate installation or policy creation.'
+    fi
+    status UPDATE 'APT package indices (network access after approval).'
+    status UPDATE 'Distribution upgrade, subject to refreshed simulation and APT confirmation.'
+    if (( NEED_INSTALL )); then status INSTALL 'needrestart, subject to revalidation and APT confirmation.'; else status SKIP 'No needrestart installation planned.'; fi
+    status REMOVE 'Autoremove with purge, subject to revalidation and APT confirmation.'
+    status REMOVE 'Downloaded APT archive files (apt-get clean), after package operations succeed.'
+    status UNCHANGED 'Existing APT sources, locks and needrestart configuration will not be forcibly altered.'
+    status SKIP 'No automatic repository disabling, manual lock deletion, dpkg repair, forced service restarts or reboot.'
+    status WARNING 'APT/dpkg and package maintainer scripts may update configuration and restart services during authorised maintenance.'
+    status UNKNOWN 'Future package hooks, repository availability, maintainer-script effects and reboot need cannot be predicted exactly.'
+    status WARNING 'Revalidation after index refresh may require another approval. Cancelling then cannot undo the index refresh or initial logging.'
+}
+
+confirm() {
+    local prompt=$1 answer
+    # Explicit terminal input only: piped yes, EOF, empty response or an
+    # invalid response never grants authorisation.
+    [[ -t 0 && -t 1 ]] || { status SKIP 'Interactive terminal required to authorise changes.'; return 1; }
+    printf '\n%s [y/N]: ' "$prompt"
+    if ! IFS= read -r answer; then return 1; fi
+    case $answer in [yY]|[yY][eE][sS]) return 0 ;; *) return 1 ;; esac
+}
+
+# Mutation helpers exist only behind the explicit phase guard. There is no
+# --apply switch, hidden privileged mode, eval, or automatic fallback.
+priv() {
+    [[ $PHASE == APPLY ]] || { status ERROR 'Privilege request refused outside apply phase.' >&2; return 125; }
+    if (( EUID == 0 )); then "$@"; else "$SUDO" -n -- "$@"; fi
+}
+
+begin_logging() {
+    local meta mode
+    [[ $PHASE == APPLY ]] || return 125
+    if [[ -L $LOG_DIR ]]; then status ERROR 'Log directory is a symbolic link; refusing.'; return 1; fi
+    if [[ ! -d $LOG_DIR ]]; then
+        priv /usr/bin/install -d -o root -g root -m 0750 -- "$LOG_DIR" || return 1
+    fi
+    meta=$(priv /usr/bin/stat -c '%u %a' -- "$LOG_DIR") || return 1
+    mode=${meta#* }
+    if [[ ${meta%% *} != 0 || ! $mode =~ ^[0-7]{3,4}$ ]] || (( (8#$mode & 022) != 0 )); then
+        status ERROR 'Log directory is not root-owned or is group/other writable; refusing.'
+        return 1
+    fi
+    LOG_FILE=$(priv /usr/bin/mktemp -- "$LOG_DIR/apt_maintenance_$(date +%Y%m%d_%H%M%S)_XXXXXXXX.log") || return 1
+    printf '%s\n' "APT Maintenance v$VERSION - authorised $(date -Is)" | priv /usr/bin/tee -a -- "$LOG_FILE" >/dev/null || return 1
+    status OK "Maintenance log: $LOG_FILE"
+    if [[ -L $ROTATE_FILE ]]; then status ERROR 'Logrotate policy is a symbolic link; refusing.'; return 1; fi
+    if [[ ! -e $ROTATE_FILE && -d /etc/logrotate.d ]]; then
+        # Fixed script and path; noclobber prevents replacing a policy
+        # created between the assessment and this operation.
+        printf '%s\n' '/var/log/apt-maintenance/*.log {' '    weekly' '    rotate 4' '    compress' '    delaycompress' '    missingok' '    notifempty' '    create 0600 root root' '}' \
+            | priv /bin/bash -c 'set -o noclobber; umask 022; cat > "$1"' bash "$ROTATE_FILE" || return 1
+        status CREATE "$ROTATE_FILE"
+    fi
+}
+
+run_logged() {
+    local -a rc
+    [[ $PHASE == APPLY && -n $LOG_FILE ]] || return 125
+    { printf '\nExecuting:'; printf ' %q' "$@"; printf '\n'; } |
+        priv /usr/bin/tee -a -- "$LOG_FILE" || return 1
+    priv "$@" 2>&1 | priv /usr/bin/tee -a -- "$LOG_FILE"
+    rc=("${PIPESTATUS[@]}")
+    if (( rc[0] != 0 || rc[1] != 0 )); then
+        status ERROR "Command status ${rc[0]}, logging status ${rc[1]}; stopping without automatic repair."
         return 1
     fi
 }
 
-# Function to prompt for confirmation and dry run
-prompt_confirmation() {
-    echo ""
-    echo -e "${BOLD}${YELLOW}============================================================${NC}"
-    echo -e "${BOLD}${YELLOW}  ⚠️  IMPORTANT WARNING${NC}"
-    echo -e "${BOLD}${YELLOW}============================================================${NC}"
-    echo ""
-    echo -e "${WHITE}This script will:${NC}"
-    echo -e "  • Run pre-flight checks (network & disk space)"
-    echo -e "  • Update and upgrade all system packages"
-    echo -e "  • Remove unused packages and clean cache"
-    echo -e "  • Install and configure needrestart"
-    echo -e "  • ${RED}AUTOMATICALLY RESTART SERVICES${NC} using outdated libraries"
-    echo -e "  • ${RED}PROMPT TO REBOOT THE SYSTEM${NC} if required after updates"
-    echo ""
-    echo -e "${YELLOW}This may cause temporary service interruptions.${NC}"
-    echo -e "${YELLOW}Ensure you have saved all work before proceeding.${NC}"
-    echo ""
-    
-    echo -e "${BOLD}${CYAN}Would you like to run in DRY RUN mode?${NC}"
-    echo -e "${CYAN}(This will show what would be done without making changes)${NC}"
-    echo -e "${BOLD}Dry Run?${NC} ${YELLOW}[y/N]${NC} "
-    read -r dryrun_response
-    
-    case "$dryrun_response" in
-        [yY][eE][sS]|[yY])
-            DRY_RUN=true
-            echo ""
-            print_warning "DRY RUN MODE ENABLED"
-            print_info "No changes will be made to your system"
-			sleep $MAX_SLEEP
-            echo ""
-            ;;
-        *)
-            DRY_RUN=false
-            echo ""
-            ;;
-    esac
-    
-    echo -e "${BOLD}Do you want to continue?${NC} ${GREEN}[Y/n]${NC} "
-    read -r response
-    
-    case "$response" in
-        [yY][eE][sS]|[yY]|"")
-			clear
-            print_info "Continuing with system maintenance..."
-			sleep $MAX_SLEEP
-			clear
-            if [ "$DRY_RUN" = true ]; then
-                print_warning "Running in DRY RUN mode - no changes will be made"
-            fi
-            echo ""
-            return 0
-            ;;
-        [nN][oO]|[nN])
-            print_warning "Operation cancelled by user"
-            echo ""
-            exit 0
-            ;;
-        *)
-            print_error "Invalid response. Please answer Y or n."
-            prompt_confirmation
-            ;;
-    esac
+# Log only once authorised. Live APT prompts remain enabled as a final safety
+# layer, since concurrent package-manager activity can invalidate a preview.
+apt_live() {
+    run_logged /usr/bin/env -u APT_CONFIG LC_ALL=C NEEDRESTART_MODE=l "$APT" \
+        -o quiet=0 -o APT::Get::Assume-Yes=false -o APT::Get::Assume-No=false \
+        -o APT::Get::AllowUnauthenticated=false -o APT::Get::force-yes=false \
+        -o APT::Get::Allow-Downgrades=false -o APT::Get::Allow-Change-Held-Packages=false \
+        -o APT::Get::Allow-Remove-Essential=false "$@"
 }
 
-# Trap for unexpected termination
-trap 'echo ""; print_error "Script terminated unexpectedly (Terminal may have closed or a service restart interrupted the session)."; exit 1' INT TERM HUP
-
-# Main execution
-clear
-
-echo -e "${BOLD}${CYAN}"
-echo "╔══════════════════════════════════════════════════════════╗"
-echo "║                                                          ║"
-echo "║           SYSTEM MAINTENANCE AND UPDATE SCRIPT           ║"
-echo "║                                                          ║"
-echo "║              Version $VERSION - $MONTH $YEAR                     ║"
-echo "║                                                          ║"
-echo "║                        V4L1K4HN                          ║"
-echo "║               http://www.insentrica.com                  ║"
-echo "║                                                          ║"
-echo "╚══════════════════════════════════════════════════════════╝"
-echo -e "${NC}"
-
-# Create log directory
-create_log_directory
-
-# Setup log rotation
-setup_log_rotation
-
-# Initialize log file
-log "INFO" "================================================================"
-log "INFO" "Starting System Maintenance Script"
-log "INFO" "Timestamp: $TIMESTAMP"
-log "INFO" "Log file: ${LOG_FILE}"
-log "INFO" "================================================================"
-
-# Display system information
-print_header "System Information"
-print_info "Hostname: $(hostname)"
-print_info "Current Kernel: $(uname -r)"
-print_info "OS: $(lsb_release -ds 2>/dev/null || cat /etc/os-release | grep PRETTY_NAME | cut -d'=' -f2 | tr -d '"')"
-print_info "Uptime: $(uptime -p 2>/dev/null || uptime)"
-echo ""
-
-# Prompt for confirmation (includes dry run option)
-prompt_confirmation
-
-# Run pre-flight checks
-run_preflight_checks
-
-# Step 1: Install and configure needrestart
-install_and_configure_needrestart
-if [ $? -ne 0 ]; then
-    print_error "Failed to install/configure needrestart. Continuing anyway..."
-fi
-
-# Step 2: Initial cleanup
-print_header "Initial Cleanup"
-print_step "1" "Cleaning apt cache"
-execute_with_correction "apt clean" "Initial apt cache clean"
-
-print_step "2" "Removing existing apt lists"
-execute_with_correction "rm -rf /var/lib/apt/lists/*" "Removal of existing apt lists"
-
-# Step 3: Update package lists
-print_header "Updating Package Lists"
-print_step "1" "Running apt update"
-execute_with_correction "apt update" "Updating package lists"
-
-# Step 4: Distribution upgrade
-print_header "Upgrading System Packages"
-print_step "1" "Running distribution upgrade"
-print_info "This may take several minutes depending on your system..."
-execute_with_correction "apt dist-upgrade -y" "Performing distribution upgrade"
-
-# Step 5: Remove unused packages
-print_header "Removing Unused Packages"
-print_step "1" "Running autoremove with purge"
-execute_with_correction "apt autoremove --purge -y" "Removing unused packages and configurations"
-
-# Step 6: Final cleanup
-print_header "Final Cleanup"
-print_step "1" "Running autoclean"
-execute_with_correction "apt autoclean -y" "Autocleaning obsolete package files"
-
-print_step "2" "Running final clean"
-execute_with_correction "apt clean" "Final apt cache clean"
-
-# Step 7: Restart services using outdated libraries
-restart_outdated_services
-
-# Step 8: Check if reboot is required
-check_reboot_required
-REBOOT_STATUS=$?
-
-# Finalisation
-echo ""
-print_header "Maintenance Complete"
-print_success "All operations completed successfully!"
-echo ""
-echo -e "${CYAN}Summary:${NC}"
-echo -e "  • Log file: ${WHITE}${LOG_FILE}${NC}"
-echo -e "  • Completed: $(date +"%Y-%m-%d %H:%M:%S")"
-if [ "$DRY_RUN" = true ]; then
-    echo -e `  • Mode: ${YELLOW}DRY RUN (no changes made)${NC}`
-fi
-echo ""
-
-if [ $REBOOT_STATUS -eq 0 ]; then
-    send_desktop_notification "System Maintenance Complete" "Reboot required to apply updates" "software-update-available"
-    
-    if [ "$DRY_RUN" = false ]; then
-        echo -e "${BOLD}Would you like to reboot the system now?${NC} ${YELLOW}[y/N]${NC} "
-        read -r reboot_response
-        case "$reboot_response" in
-            [yY][eE][sS]|[yY])
-                print_info "Rebooting system in 5 seconds..."
-                sleep 5
-                reboot
-                ;;
-            *)
-                print_info "Reboot postponed. Please remember to reboot manually."
-                ;;
-        esac
+revalidate() {
+    local var=$1 label=$2 old fresh; shift 2
+    old=${!var}
+    capture_plan fresh "$@" || return 1
+    if [[ $(plan_key "$old") != "$(plan_key "$fresh")" ]]; then
+        status WARNING "$label has changed since its approved assessment."
+        show_plan "Previous plan: $label" "$old"
+        show_plan "Revised plan: $label" "$fresh"
+        confirm 'Authorise this revised package plan?' || return 2
+    else
+        status OK "$label matches the previously assessed actions."
     fi
-    echo ""
-else
-    send_desktop_notification "System Maintenance Complete" "All updates and cleanup completed successfully" "emblem-ok"
-fi
+    printf -v "$var" '%s' "$fresh"
+}
 
-echo -e "${GREEN}============================================================${NC}"
-echo -e "${GREEN}  Thank you for using the System Maintenance Script${NC}"
-echo -e "${GREEN}============================================================${NC}"
-echo ""
+# A native APT decline can return success when nothing was done. Re-simulate
+# immediately: pending package actions mean the operation is incomplete and
+# subsequent maintenance must not silently continue.
+verify_completed() {
+    local fresh
+    capture_plan fresh "$@" || return 1
+    if printf '%s\n' "$fresh" | awk '/^(Inst|Conf|Remv|Purg) / {seen=1} END {exit !seen}'; then
+        status WARNING 'Package actions remain after APT returned; stopping for review.'
+        show_plan 'Remaining actions' "$fresh"
+        return 1
+    fi
+}
 
-log "INFO" "================================================================"
-log "INFO" "System maintenance completed successfully"
-log "INFO" "================================================================"
+apply_maintenance() {
+    local rc
+    PHASE=APPLY
+    heading 'Authorised maintenance'
+    if (( EUID != 0 )); then
+        "$SUDO" -v || { status ERROR 'Administrative authorisation failed; no maintenance command has run.'; return 1; }
+    fi
+    begin_logging || return 1
+    apt_live -o APT::Update::Error-Mode=any update || return 1
 
-exit 0
+    # Revalidate each plan immediately before applying it. A later independent
+    # plan may change as a consequence of an earlier package transaction.
+    revalidate UPGRADE_PLAN 'Distribution upgrade' dist-upgrade; rc=$?
+    (( rc == 0 )) || return "$rc"
+    apt_live dist-upgrade || return 1
+    verify_completed dist-upgrade || return 1
+
+    if (( NEED_INSTALL )) && ! command -v needrestart >/dev/null 2>&1; then
+        revalidate NEED_PLAN 'needrestart installation' install needrestart; rc=$?
+        (( rc == 0 )) || return "$rc"
+        apt_live install needrestart || return 1
+        verify_completed install needrestart || return 1
+    fi
+
+    revalidate AUTOREMOVE_PLAN 'Autoremove with purge' autoremove --purge; rc=$?
+    (( rc == 0 )) || return "$rc"
+    apt_live autoremove --purge || return 1
+    verify_completed autoremove --purge || return 1
+    apt_live clean || return 1
+    heading 'Service and reboot assessment'
+    if [[ -x /usr/sbin/needrestart ]]; then
+        # List only; no persistent configuration edits or blanket restarts.
+        run_logged /usr/bin/env NEEDRESTART_MODE=l /usr/sbin/needrestart -b -r l || return 1
+    else
+        status SKIP 'needrestart unavailable; review services manually.'
+    fi
+    check_reboot
+    status OK 'Authorised maintenance commands completed. No automatic reboot.'
+    printf 'Log: %s\n' "$LOG_FILE"
+}
+
+main() {
+    banner
+    assess_system
+    assess_packages
+    describe_changes
+    heading '[4/4] Review and authorisation'
+    if (( BLOCKED != 0 )); then
+        status BLOCKED 'Assessment incomplete. Live maintenance is disabled; resolve the reported prerequisites separately.'
+        status OK 'Exiting without maintenance changes.'
+        return 3
+    fi
+    status OK 'Assessment complete. No maintenance actions have been performed.'
+    if ! confirm 'Proceed with the proposed maintenance?'; then
+        status OK 'Exited without applying maintenance or creating maintenance logs.'
+        return 0
+    fi
+    if apply_maintenance; then return 0; else
+        local rc=$?
+        if (( rc == 2 )); then
+            status WARNING 'Revised plan declined. Earlier authorised changes may remain.'
+        else
+            status ERROR 'Maintenance stopped. Earlier authorised changes may remain.'
+        fi
+        [[ -z $LOG_FILE ]] || printf 'Review log: %s\n' "$LOG_FILE"
+        return "$rc"
+    fi
+}
+
+main
+exit $?
