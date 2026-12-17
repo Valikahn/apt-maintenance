@@ -156,6 +156,26 @@ capture_plan() {
         printf '%s\n' "$output"
         return 1
     fi
+    # A positive count without corresponding action records is not an
+    # actionable preview. Compare distinct package names (architecture
+    # suffixes preserved) to the summary; allow extra purge records because
+    # residual configurations need not count as installed-package removals.
+    # Reject contradictory/multiple summaries rather than guessing.
+    if ! printf '%s\n' "$output" | awk '
+        /^Inst / {if (!inst_seen[$2]++) inst++}
+        /^(Remv|Purg) / {if (!rem_seen[$2]++) removed++}
+        /^[0-9]+ upgraded, [0-9]+ newly installed, [0-9]+ to remove and [0-9]+ not upgraded\./ {
+            summaries++; expected_inst=$1+$3; expected_removed=$6+0
+        }
+        /^[[:space:]]*Upgrading: [0-9]+, Installing: [0-9]+, Removing: [0-9]+, Not Upgrading: [0-9]+/ {
+            summaries++; expected_inst=$2+$4; expected_removed=$6+0
+        }
+        END {exit !(summaries==1 && inst>=expected_inst && removed>=expected_removed)}
+    '; then
+        status BLOCKED "APT did not return a complete package action list: $*"
+        printf '%s\n' "$output"
+        return 1
+    fi
     printf -v "$result_name" '%s' "$output"
 }
 
