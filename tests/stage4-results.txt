@@ -1,0 +1,69 @@
+APT MAINTENANCE v1.2.0 - STAGE 4 AUTOMATED SAFETY TEST RESULTS
+Date: 17 December 2026
+Environment: Debian GNU/Linux 13 (trixie); unprivileged execution.
+Command: python3 -B tests/test_safety.py
+Script Git blob SHA: f7adf29a9f21898ee16204ae1802ad14319eb1ce
+Test suite Git blob SHA: 896bf5c36bb4e1155e41ecc308569702a6dffdd8
+
+Scope: real CLI/syntax checks, real blocked/noninteractive preflight, and disposable instrumented fixtures. All simulated live commands were intercepted; no genuine package installation, upgrade, removal, or privileged maintenance was performed.
+
+Defect identified: APT summaries with nonzero package counts but missing/incomplete action records were accepted. Negative regression cases failed before correction; after the correction, missing, incomplete, and duplicate records are rejected.
+
+Isolation capability: Bubblewrap denied network namespace setup (Operation not permitted). strace denied ptrace (Operation not permitted). APT package database and local package indices are absent in the execution environment.
+
+Stage 5 remains necessary: successful real sandboxed APT simulation, full filesystem/system integrity comparison, network monitoring, and syscall tracing on snapshot-backed Linux VMs.
+
+
+
+Unedited successful test-run output:
+test_large_plan_can_be_reported_without_here_string (__main__.FunctionSafetyTests.test_large_plan_can_be_reported_without_here_string) ... ok
+test_plan_key_detects_changes_even_when_counts_match (__main__.FunctionSafetyTests.test_plan_key_detects_changes_even_when_counts_match) ... ok
+test_real_privilege_and_mutation_guards (__main__.FunctionSafetyTests.test_real_privilege_and_mutation_guards) ... ok
+test_clear_screen_tty_only (__main__.OriginalCLITests.test_clear_screen_tty_only) ... ok
+test_help (__main__.OriginalCLITests.test_help) ... ok
+test_invalid_argument_never_enables_apply (__main__.OriginalCLITests.test_invalid_argument_never_enables_apply) ... ok
+test_real_preflight_noninteractive_never_authorises (__main__.OriginalCLITests.test_real_preflight_noninteractive_never_authorises) ... ok
+test_syntax (__main__.OriginalCLITests.test_syntax) ... ok
+test_version (__main__.OriginalCLITests.test_version) ... ok
+test_approved_workflow_order_is_mocked (__main__.SafetyFixtureTests.test_approved_workflow_order_is_mocked) ... ok
+test_apt_warning_blocks (__main__.SafetyFixtureTests.test_apt_warning_blocks) ... ok
+test_autoremove_failure_stops_before_clean (__main__.SafetyFixtureTests.test_autoremove_failure_stops_before_clean) ... ok
+test_autoremove_simulation_failure_blocks (__main__.SafetyFixtureTests.test_autoremove_simulation_failure_blocks) ... ok
+test_broken_dpkg_blocks (__main__.SafetyFixtureTests.test_broken_dpkg_blocks) ... ok
+test_changed_autoremove_decline_stops_before_removal (__main__.SafetyFixtureTests.test_changed_autoremove_decline_stops_before_removal) ... ok
+test_changed_upgrade_approval_continues_mocked (__main__.SafetyFixtureTests.test_changed_upgrade_approval_continues_mocked) ... ok
+test_changed_upgrade_requires_second_approval_and_decline_stops (__main__.SafetyFixtureTests.test_changed_upgrade_requires_second_approval_and_decline_stops) ... ok
+test_decline_no (__main__.SafetyFixtureTests.test_decline_no) ... ok
+test_default_enter (__main__.SafetyFixtureTests.test_default_enter) ... ok
+test_eof (__main__.SafetyFixtureTests.test_eof) ... ok
+test_existing_configuration_remains_unchanged (__main__.SafetyFixtureTests.test_existing_configuration_remains_unchanged) ... ok
+test_held_packages_reported (__main__.SafetyFixtureTests.test_held_packages_reported) ... ok
+test_interrupt_before_authorisation (__main__.SafetyFixtureTests.test_interrupt_before_authorisation) ... ok
+test_invalid_confirmation (__main__.SafetyFixtureTests.test_invalid_confirmation) ... ok
+test_logging_failure_stops_before_refresh (__main__.SafetyFixtureTests.test_logging_failure_stops_before_refresh) ... ok
+test_low_disk_blocks (__main__.SafetyFixtureTests.test_low_disk_blocks) ... ok
+test_missing_apt_blocks (__main__.SafetyFixtureTests.test_missing_apt_blocks) ... ok
+test_missing_bubblewrap_blocks_without_dependency_installation (__main__.SafetyFixtureTests.test_missing_bubblewrap_blocks_without_dependency_installation) ... ok
+test_missing_dpkg_database_blocks (__main__.SafetyFixtureTests.test_missing_dpkg_database_blocks) ... ok
+test_missing_package_lists_blocks (__main__.SafetyFixtureTests.test_missing_package_lists_blocks) ... ok
+test_modern_apt_summary_supported (__main__.SafetyFixtureTests.test_modern_apt_summary_supported) ... ok
+test_namespace_failure_never_falls_back (__main__.SafetyFixtureTests.test_namespace_failure_never_falls_back) ... ok
+test_needrestart_install_only_after_approval_mocked (__main__.SafetyFixtureTests.test_needrestart_install_only_after_approval_mocked) ... ok
+test_needrestart_installed_skips_install_simulation (__main__.SafetyFixtureTests.test_needrestart_installed_skips_install_simulation) ... ok
+test_needrestart_missing_does_not_install_during_assessment (__main__.SafetyFixtureTests.test_needrestart_missing_does_not_install_during_assessment) ... ok
+test_needrestart_optional_failure_skips (__main__.SafetyFixtureTests.test_needrestart_optional_failure_skips) ... ok
+test_no_repository_sources_blocks (__main__.SafetyFixtureTests.test_no_repository_sources_blocks) ... ok
+test_pending_actions_after_apt_success_stop_later_operations (__main__.SafetyFixtureTests.test_pending_actions_after_apt_success_stop_later_operations) ... ok
+test_piped_yes_is_not_authorisation (__main__.SafetyFixtureTests.test_piped_yes_is_not_authorisation) ... ok
+test_positive_package_summary_without_action_records_blocks (__main__.SafetyFixtureTests.test_positive_package_summary_without_action_records_blocks) ... ok
+test_refresh_failure_stops_no_repair (__main__.SafetyFixtureTests.test_refresh_failure_stops_no_repair) ... ok
+test_sudo_denied_stops_without_logs (__main__.SafetyFixtureTests.test_sudo_denied_stops_without_logs) ... ok
+test_symlink_log_directory_blocks (__main__.SafetyFixtureTests.test_symlink_log_directory_blocks) ... ok
+test_symlink_logrotate_blocks (__main__.SafetyFixtureTests.test_symlink_logrotate_blocks) ... ok
+test_unknown_output_blocks (__main__.SafetyFixtureTests.test_unknown_output_blocks) ... ok
+test_upgrade_failure_stops_before_autoremove (__main__.SafetyFixtureTests.test_upgrade_failure_stops_before_autoremove) ... ok
+
+----------------------------------------------------------------------
+Ran 46 tests in 5.214s
+
+OK
