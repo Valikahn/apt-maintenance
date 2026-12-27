@@ -610,7 +610,5 @@ SHA-256 is recommended for routine integrity verification. MD5 and SHA-1 are inc
 - Added centralised version-control variables for the version, month and year
 
 ---
-[!["Buy Me A Coffee"](https://www.buymeacoffee.com/assets/img/custom_images/orange_img.png)](https://buymeacoffee.com/v4l1k4hn)  
-
 **Powered on ☕ made with ❤️ by [V4L1K4HN](https://tryhackme.com/p/V4L1K4HN)**  
 ⭐ If this project is useful, consider starring it on GitHub.
